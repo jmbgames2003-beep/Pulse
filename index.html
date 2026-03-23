@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-title" content="PULSE"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black"/>
+  <meta name="theme-color" content="#000000"/>
+  <link rel="manifest" href="manifest.json"/>
+  <link rel="apple-touch-icon" href="icon-192.png"/>
+  <title>PULSE</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap');
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      background: #000;
+      display: flex; align-items: center; justify-content: center;
+      width: 100vw; height: 100dvh; /* dvh respeta barra de nav móvil */
+      overflow: hidden;
+      font-family: 'Share Tech Mono', monospace;
+      touch-action: none;
+    }
+    canvas { display: block; }
+
+
+
+    /* ── Botón pausa ── */
+    #btn-pause {
+      position: fixed; top: 16px; right: 16px;
+      width: 44px; height: 44px;
+      display: none;
+      align-items: center; justify-content: center;
+      z-index: 10;
+      cursor: pointer;
+      pointer-events: all;
+    }
+    #btn-pause svg { width: 22px; height: 22px; opacity: 0.45; }
+    #btn-pause:active svg { opacity: 0.9; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<!-- Botón pausa móvil -->
+<div id="btn-pause">
+  <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round">
+    <rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>
+  </svg>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const btnPause  = document.getElementById('btn-pause');
+
+// ─── Detección móvil ─────────────────────────────────────────
+const isMobile = () => window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 768;
+let mobile = isMobile();
+function applyMobileUI() {
+  mobile = isMobile();
+  btnPause.style.display = mobile ? 'flex' : 'none';
+}
+applyMobileUI();
+window.addEventListener('resize', applyMobileUI);
+
+// ─── Canvas resize ───────────────────────────────────────────
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// Escala de texto responsive
+function fs(base) {
+  const scale = Math.min(canvas.width, canvas.height) / 600;
+  return Math.round(base * Math.max(0.7, scale)) + 'px Share Tech Mono';
+}
+
+// ─── Audio ────────────────────────────────────────────────────
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function unlockAudio() { if (audioCtx.state === 'suspended') audioCtx.resume(); }
+
+function playTone(freq, type, duration, vol = 0.15) {
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+  gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  osc.start(); osc.stop(audioCtx.currentTime + duration);
+}
+function soundStart()   { [220,440,880].forEach((f,i) => setTimeout(() => playTone(f,'sine',0.18,0.1), i*80)); }
+function soundLevelUp() { [440,554,659,880].forEach((f,i) => setTimeout(() => playTone(f,'square',0.15,0.08), i*60)); }
+function soundPause()   { playTone(330,'sine',0.12,0.08); }
+function soundResume()  { playTone(550,'sine',0.12,0.08); }
+function soundDeath() {
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.6);
+  gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.6);
+  osc.start(); osc.stop(audioCtx.currentTime + 0.6);
+}
+function soundNearMiss() { playTone(1200,'sine',0.04,0.05); }
+
+// ─── Niveles ──────────────────────────────────────────────────
+function getLevelThresholds() {
+  const thresholds = [0, 10, 20, 30, 45, 55];
+  for (let lvl = 6; lvl < 50; lvl++) {
+    const prev = thresholds[thresholds.length - 1];
+    const gap  = 20 + (lvl - 4) * 5;
+    thresholds.push(prev + gap);
+  }
+  return thresholds;
+}
+const THRESHOLDS = getLevelThresholds();
+
+const LEVEL_COLORS = [
+  '#ff3366','#ff6633','#ff9900','#ffcc00','#cc33ff',
+  '#3399ff','#00ffcc','#00ff66','#ff33cc','#ff6600',
+];
+function getLevelColor(lvl) { return LEVEL_COLORS[(lvl-1) % LEVEL_COLORS.length]; }
+
+function getLevelData(t) {
+  let lvl = 1;
+  for (let i = THRESHOLDS.length-1; i >= 0; i--) { if (t >= THRESHOLDS[i]) { lvl = i+1; break; } }
+  let speedMult, spawnMin;
+  if (lvl <= 5) {
+    speedMult = [1.0,1.3,1.65,2.0,2.5][lvl-1];
+    spawnMin  = [85, 65, 48,  34, 22][lvl-1];
+  } else {
+    speedMult = 2.5 + (lvl-5) * 0.18;
+    spawnMin  = Math.max(10, 22 - (lvl-5) * 1.5);
+  }
+  return { level: lvl, label: 'LVL '+lvl, color: getLevelColor(lvl), speedMult, spawnMin };
+}
+
+// ─── Highscore ────────────────────────────────────────────────
+let highscore = parseFloat(localStorage.getItem('pulse_hs') || '0');
+function saveHighscore(s) {
+  if (s > highscore) { highscore = s; localStorage.setItem('pulse_hs', s.toFixed(2)); return true; }
+  return false;
+}
+
+// ─── Estado ───────────────────────────────────────────────────
+const STATE = { INTRO:0, PLAYING:1, PAUSED:2, DEAD:3 };
+let state = STATE.INTRO;
+
+let introParts = [];
+function spawnIntroParts() {
+  introParts = [];
+  for (let i = 0; i < 38; i++) {
+    introParts.push({
+      x: Math.random()*canvas.width, y: Math.random()*canvas.height,
+      r: 1+Math.random()*3, vx: (Math.random()-0.5)*0.4, vy: -0.2-Math.random()*0.5,
+      color: LEVEL_COLORS[Math.floor(Math.random()*LEVEL_COLORS.length)],
+      alpha: 0.2+Math.random()*0.5,
+    });
+  }
+}
+spawnIntroParts();
+
+let pulsePhase = 0;
+
+// ─── Rail & jugador ───────────────────────────────────────────
+// Rail siempre al 75%, sin zona de botones
+function railY()    { return canvas.height * 0.75; }
+function touchZoneH() { return 0; }
+
+const RAIL_PAD = 60, PLAYER_SIZE = 18, PLAYER_SPD = 5;
+let player = { x:0, get y() { return railY() - PLAYER_SIZE/2; }, vx:0 };
+function resetPlayer() { player.x = canvas.width/2; player.vx = 0; }
+
+// ─── Juego ────────────────────────────────────────────────────
+let obstacles=[], particles=[];
+let spawnTimer=0, score=0, startTime=0;
+let deathScore=0, isNewBest=false;
+let currentLevel=0, levelAnim=0, tickTimer=0;
+const OBS_SIZES = [14,18,22,28];
+
+function spawnObstacle() {
+  const lv   = getLevelData(score);
+  const x    = RAIL_PAD + Math.random()*(canvas.width - RAIL_PAD*2);
+  const size = OBS_SIZES[Math.floor(Math.random()*OBS_SIZES.length)];
+  obstacles.push({ x, y:-size, size, speed:(2.5+Math.random()*2)*lv.speedMult, color:lv.color });
+}
+
+function burst(x,y,color,n=28) {
+  for (let i=0;i<n;i++) {
+    const a=Math.random()*Math.PI*2, sp=1.5+Math.random()*4;
+    particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:1,color,size:2+Math.random()*4});
+  }
+}
+
+function collides(p,o) {
+  const dx=p.x-o.x,dy=p.y-o.y; return Math.sqrt(dx*dx+dy*dy)<(PLAYER_SIZE/2+o.size/2)*0.82;
+}
+function nearMiss(p,o) {
+  const dx=p.x-o.x,dy=p.y-o.y;
+  return Math.sqrt(dx*dx+dy*dy)<(PLAYER_SIZE/2+o.size/2)*1.9 && Math.abs(o.y-p.y)<28;
+}
+
+function restartGame() {
+  obstacles=[]; particles=[]; spawnTimer=0; score=0;
+  currentLevel=0; levelAnim=0; tickTimer=0;
+  startTime=performance.now(); isNewBest=false;
+  resetPlayer(); state=STATE.PLAYING;
+}
+
+function doPause() {
+  soundPause(); pauseStart=performance.now(); state=STATE.PAUSED;
+  btnPause.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round">
+    <polygon points="5,3 19,12 5,21"/></svg>`;
+}
+function doResume() {
+  soundResume(); startTime+=performance.now()-pauseStart; state=STATE.PLAYING;
+  btnPause.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round">
+    <rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
+}
+
+// ─── Inputs teclado ───────────────────────────────────────────
+const keys = {};
+let pauseStart = 0;
+window.addEventListener('keydown', e => {
+  unlockAudio(); keys[e.key]=true;
+  if (state===STATE.INTRO  && (e.key===' '||e.key==='Enter'))                    { soundStart(); restartGame(); }
+  else if (state===STATE.PLAYING && e.key==='Escape')                            { doPause(); }
+  else if (state===STATE.PAUSED  && (e.key==='Escape'||e.key===' '||e.key==='Enter')) { doResume(); }
+  else if (state===STATE.PAUSED  && (e.key==='r'||e.key==='R'))                  { soundStart(); restartGame(); }
+  else if (state===STATE.PAUSED  && (e.key==='q'||e.key==='Q'))                  { state=STATE.INTRO; spawnIntroParts(); }
+  else if (state===STATE.DEAD    && (e.key===' '||e.key==='Enter'))               { soundStart(); restartGame(); }
+  else if (state===STATE.DEAD    && (e.key==='q'||e.key==='Q'))                   { state=STATE.INTRO; spawnIntroParts(); }
+});
+window.addEventListener('keyup', e => { keys[e.key]=false; });
+
+// ─── Botón pausa táctil ───────────────────────────────────────
+btnPause.addEventListener('touchstart', e => {
+  e.stopPropagation(); unlockAudio();
+  if (state===STATE.PLAYING) doPause();
+  else if (state===STATE.PAUSED) doResume();
+}, { passive:true });
+
+// ─── Inputs táctiles (seguimiento directo del dedo) ───────────
+// El jugador va exactamente donde está el dedo en X
+let touchDir    = 0;   // usado solo como fallback en update()
+let touchActive = false;
+let touchTargetX = null;
+
+canvas.addEventListener('touchstart', e => {
+  unlockAudio();
+  if (state===STATE.INTRO)  { soundStart(); restartGame(); return; }
+  if (state===STATE.DEAD)   { soundStart(); restartGame(); return; }
+  if (state===STATE.PAUSED) {
+    // Tres zonas horizontales: izquierdo=Menú, centro=Continuar, derecho=Reiniciar
+    const tx = e.touches[0].clientX;
+    const third = canvas.width / 3;
+    if      (tx < third)         { state=STATE.INTRO; spawnIntroParts(); }
+    else if (tx > third * 2)     { soundStart(); restartGame(); }
+    else                          { doResume(); }
+    return;
+  }
+  touchActive  = true;
+  touchTargetX = e.touches[0].clientX;
+}, {passive:true});
+
+canvas.addEventListener('touchmove', e => {
+  if (state!==STATE.PLAYING) return;
+  touchTargetX = e.touches[0].clientX;
+}, {passive:true});
+
+canvas.addEventListener('touchend', () => {
+  touchActive  = false;
+  touchTargetX = null;
+  touchDir     = 0;
+}, {passive:true});
+
+// ─── Update ───────────────────────────────────────────────────
+function update() {
+  pulsePhase += 0.03;
+
+  if (state===STATE.INTRO || state===STATE.PAUSED) {
+    introParts.forEach(p => {
+      p.x+=p.vx; p.y+=p.vy;
+      if (p.y<-10) { p.y=canvas.height+5; p.x=Math.random()*canvas.width; }
+    });
+  }
+
+  for (let i=particles.length-1;i>=0;i--) {
+    const p=particles[i]; p.x+=p.vx; p.y+=p.vy; p.vy+=0.12; p.life-=0.025;
+    if (p.life<=0) particles.splice(i,1);
+  }
+
+  if (state!==STATE.PLAYING) return;
+
+  score = (performance.now()-startTime)/1000;
+
+  const lv=getLevelData(score), lvIdx=lv.level;
+  if (lvIdx>currentLevel) { currentLevel=lvIdx; levelAnim=120; soundLevelUp(); }
+  if (levelAnim>0) levelAnim--;
+
+  const railLeft=RAIL_PAD+PLAYER_SIZE/2, railRight=canvas.width-RAIL_PAD-PLAYER_SIZE/2;
+
+  if (touchActive && touchTargetX !== null) {
+    // Móvil: el jugador sigue directamente la X del dedo con amortiguación suave
+    const diff = touchTargetX - player.x;
+    const deadzone = 4; // evita vibración cuando está justo encima
+    if (Math.abs(diff) > deadzone) {
+      player.vx = Math.sign(diff) * Math.min(Math.abs(diff) * 0.25, PLAYER_SPD * 1.5);
+    } else {
+      player.vx = 0;
+    }
+  } else if (keys['ArrowLeft']||keys['a']||keys['A']) {
+    player.vx = -PLAYER_SPD;
+  } else if (keys['ArrowRight']||keys['d']||keys['D']) {
+    player.vx =  PLAYER_SPD;
+  } else {
+    player.vx *= 0.7;
+  }
+  player.x=Math.max(railLeft,Math.min(railRight,player.x+player.vx));
+
+  const interval=Math.max(lv.spawnMin, 90-score*0.7);
+  if (++spawnTimer>=interval) { spawnObstacle(); spawnTimer=0; }
+
+  let danger=false;
+  for (let i=obstacles.length-1;i>=0;i--) {
+    const o=obstacles[i]; o.y+=o.speed;
+    if (collides(player,o)) {
+      burst(player.x,player.y,'#00ffcc'); burst(o.x,o.y,o.color,20);
+      soundDeath(); deathScore=score; isNewBest=saveHighscore(score);
+      state=STATE.DEAD; return;
+    }
+    if (nearMiss(player,o)) danger=true;
+    if (o.y>canvas.height+o.size) obstacles.splice(i,1);
+  }
+  if (danger) { if(++tickTimer%15===0) soundNearMiss(); } else tickTimer=0;
+}
+
+// ─── Draw helpers ─────────────────────────────────────────────
+function drawCenteredText(text,font,color,x,y,glow=null) {
+  ctx.textAlign='center';
+  if (glow) { ctx.shadowColor=glow; ctx.shadowBlur=18; }
+  ctx.fillStyle=color; ctx.font=font; ctx.fillText(text,x,y); ctx.shadowBlur=0;
+}
+function drawOverlay(alpha) { ctx.fillStyle=`rgba(0,0,0,${alpha})`; ctx.fillRect(0,0,canvas.width,canvas.height); }
+function drawIntroParts() {
+  introParts.forEach(p => {
+    ctx.globalAlpha=p.alpha; ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+  }); ctx.globalAlpha=1;
+}
+function drawRail() {
+  const ry=railY();
+  ctx.strokeStyle='#1a1a1a'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(RAIL_PAD,ry); ctx.lineTo(canvas.width-RAIL_PAD,ry); ctx.stroke();
+  ctx.fillStyle='#1a1a1a';
+  ctx.fillRect(RAIL_PAD-1,ry-6,2,12);
+  ctx.fillRect(canvas.width-RAIL_PAD-1,ry-6,2,12);
+}
+function drawPlayer() {
+  const g=ctx.createRadialGradient(player.x,player.y,0,player.x,player.y,PLAYER_SIZE*2.5);
+  g.addColorStop(0,'rgba(0,255,204,0.18)'); g.addColorStop(1,'rgba(0,255,204,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(player.x,player.y,PLAYER_SIZE*2.5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#00ffcc'; ctx.shadowColor='#00ffcc'; ctx.shadowBlur=14;
+  ctx.beginPath();
+  ctx.moveTo(player.x,               player.y-PLAYER_SIZE/2);
+  ctx.lineTo(player.x+PLAYER_SIZE/2, player.y);
+  ctx.lineTo(player.x,               player.y+PLAYER_SIZE/2);
+  ctx.lineTo(player.x-PLAYER_SIZE/2, player.y);
+  ctx.closePath(); ctx.fill(); ctx.shadowBlur=0;
+}
+function drawObstacles() {
+  obstacles.forEach(o => {
+    ctx.fillStyle=o.color; ctx.shadowColor=o.color; ctx.shadowBlur=10;
+    ctx.beginPath(); ctx.arc(o.x,o.y,o.size/2,0,Math.PI*2); ctx.fill(); ctx.shadowBlur=0;
+  });
+}
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.globalAlpha=p.life; ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.size*p.life,0,Math.PI*2); ctx.fill();
+  }); ctx.globalAlpha=1;
+}
+
+// Zona touch visual (solo móvil)
+function drawTouchZone() {
+  if (!mobile || state!==STATE.PLAYING) return;
+  const zh=touchZoneH(), y=canvas.height-zh, W=canvas.width;
+  // Separador sutil
+  ctx.strokeStyle='rgba(255,255,255,0.05)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  // Separador central
+  ctx.beginPath(); ctx.moveTo(W/2,y); ctx.lineTo(W/2,canvas.height); ctx.stroke();
+}
+
+// ─── Draw ─────────────────────────────────────────────────────
+function draw() {
+  const W=canvas.width, H=canvas.height;
+  const lv=getLevelData(score);
+
+  // ── INTRO ──
+  if (state===STATE.INTRO) {
+    ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H);
+    drawIntroParts();
+    const pulse=0.04+0.03*Math.sin(pulsePhase);
+    ctx.strokeStyle=`rgba(0,255,204,${pulse})`; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(W/2,H/2,160+20*Math.sin(pulsePhase),0,Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(W/2,H/2,220+20*Math.sin(pulsePhase+1),0,Math.PI*2); ctx.stroke();
+
+    drawCenteredText('PULSE',fs(88),'#00ffcc',W/2,H/2-20,'#00ffcc');
+    drawCenteredText('SURVIVAL',fs(13),'rgba(0,255,204,0.5)',W/2,H/2+16);
+    ctx.strokeStyle='rgba(255,255,255,0.1)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(W/2-80,H/2+38); ctx.lineTo(W/2+80,H/2+38); ctx.stroke();
+    if (highscore>0) drawCenteredText('RÉCORD  '+highscore.toFixed(2)+'s',fs(12),'rgba(255,204,0,0.7)',W/2,H/2+64);
+
+    if (Math.floor(Date.now()/600)%2===0) {
+      const hint = mobile ? 'TOCA PARA COMENZAR' : 'PULSA ESPACIO PARA COMENZAR';
+      drawCenteredText(hint,fs(11),'rgba(255,255,255,0.5)',W/2,H-52);
+    }
+    const controls = mobile ? 'DESLIZA IZQUIERDA / DERECHA  ·  ⏸ PAUSA' : '← → / A D  para mover  ·  ESC pausa';
+    drawCenteredText(controls,fs(10),'rgba(255,255,255,0.2)',W/2,H-28);
+    return;
+  }
+
+  // ── FONDO TRAIL ──
+  ctx.fillStyle='rgba(0,0,0,0.18)'; ctx.fillRect(0,0,W,H);
+
+  drawRail();
+  if (state!==STATE.DEAD) drawPlayer();
+  drawObstacles();
+  drawParticles();
+  drawTouchZone();
+
+  // ── HUD ──
+  if (state===STATE.PLAYING || state===STATE.PAUSED) {
+    ctx.textAlign='left'; ctx.fillStyle='rgba(255,255,255,0.4)';
+    ctx.font=fs(11); ctx.fillText('TIEMPO',36,44);
+    ctx.fillStyle='#fff'; ctx.font=fs(32);
+    ctx.fillText(score.toFixed(2)+'s',36,76);
+
+    // En móvil el nivel va debajo del tiempo (no en la esquina derecha donde está el botón pausa)
+    const lvX = mobile ? 36 : W-36;
+    const lvAlign = mobile ? 'left' : 'right';
+    ctx.textAlign=lvAlign; ctx.fillStyle=lv.color;
+    ctx.font=fs(11); ctx.fillText('NIVEL',lvX, mobile?96:44);
+    ctx.font=fs(32); ctx.fillText(lv.label,lvX, mobile?128:76);
+
+    const nextThreshold=THRESHOLDS[lv.level]||null;
+    if (nextThreshold) {
+      const remaining=Math.max(0,nextThreshold-score);
+      ctx.textAlign=lvAlign; ctx.fillStyle='rgba(255,255,255,0.2)';
+      ctx.font=fs(10);
+      ctx.fillText('PRÓX. LVL  '+remaining.toFixed(1)+'s', lvX, mobile?148:96);
+    }
+
+    ctx.textAlign='center'; ctx.fillStyle='rgba(255,255,255,0.22)';
+    ctx.font=fs(11); ctx.fillText('RÉCORD  '+highscore.toFixed(2)+'s',W/2,44);
+
+    if (levelAnim>0 && state===STATE.PLAYING) {
+      ctx.globalAlpha=Math.min(1,levelAnim/30);
+      ctx.textAlign='center'; ctx.fillStyle=lv.color;
+      ctx.shadowColor=lv.color; ctx.shadowBlur=24;
+      ctx.font=fs(48); ctx.fillText(lv.label,W/2,H/2-20);
+      ctx.font=fs(13); ctx.fillStyle='#fff';
+      ctx.fillText('VELOCIDAD AUMENTADA',W/2,H/2+18);
+      ctx.shadowBlur=0; ctx.globalAlpha=1;
+    }
+
+    if (score<3 && state===STATE.PLAYING && !mobile) {
+      ctx.textAlign='center';
+      ctx.fillStyle=`rgba(255,255,255,${Math.max(0,0.35-score*0.12)})`;
+      ctx.font=fs(11);
+      ctx.fillText('← → / A D  para mover  ·  ESC para pausar',W/2,H-36);
+    }
+  }
+
+  // ── PAUSA ──
+  if (state===STATE.PAUSED) {
+    drawOverlay(0.65); drawIntroParts();
+    const pulse=0.04+0.025*Math.sin(pulsePhase);
+    ctx.strokeStyle=`rgba(255,204,0,${pulse})`; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(W/2,H/2,150+15*Math.sin(pulsePhase),0,Math.PI*2); ctx.stroke();
+    drawCenteredText('PAUSA',fs(52),'#ffcc00',W/2,H/2-30,'#ffcc00');
+    ctx.strokeStyle='rgba(255,255,255,0.1)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(W/2-100,H/2-4); ctx.lineTo(W/2+100,H/2-4); ctx.stroke();
+
+    const pauseOpts = mobile
+      ? [{key:'← TOCA IZQUIERDA',label:'MENÚ',color:'#fff'},{key:'TOCA CENTRO',label:'CONTINUAR',color:'#00ffcc'},{key:'TOCA DERECHA →',label:'REINICIAR',color:'#fff'}]
+      : [{key:'ESC / ESPACIO',label:'CONTINUAR',color:'#00ffcc'},{key:'R',label:'REINICIAR',color:'#fff'},{key:'Q',label:'MENÚ',color:'#fff'}];
+
+    pauseOpts.forEach((o,i) => {
+      const y=H/2+32+i*28;
+      ctx.textAlign='center'; ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.font=fs(11); ctx.fillText(o.key,W/2-60,y);
+      ctx.fillStyle=o.color; ctx.font=fs(12); ctx.fillText(o.label,W/2+40,y);
+    });
+
+    if (mobile) {
+      drawCenteredText('toca izquierda · centro · derecha',fs(10),'rgba(255,255,255,0.2)',W/2,H/2+120);
+    }
+  }
+
+  // ── GAME OVER ──
+  if (state===STATE.DEAD) {
+    drawOverlay(0.62);
+    const cx=W/2, cy=H/2;
+    ctx.textAlign='center';
+    const deathLv=getLevelData(deathScore);
+
+    ctx.fillStyle=deathLv.color; ctx.shadowColor=deathLv.color; ctx.shadowBlur=12;
+    ctx.font=fs(11); ctx.fillText('CAÍSTE EN  '+deathLv.label,cx,cy-82); ctx.shadowBlur=0;
+
+    ctx.fillStyle='#ff3366'; ctx.shadowColor='#ff3366'; ctx.shadowBlur=16;
+    ctx.font=fs(11); ctx.fillText('GAME  OVER',cx,cy-60); ctx.shadowBlur=0;
+
+    ctx.fillStyle='#fff'; ctx.font=fs(60); ctx.fillText(deathScore.toFixed(2)+'s',cx,cy+8);
+
+    if (isNewBest) {
+      ctx.fillStyle='#ffcc00'; ctx.shadowColor='#ffcc00'; ctx.shadowBlur=14;
+      ctx.font=fs(13); ctx.fillText('✦  NUEVO RÉCORD  ✦',cx,cy+44); ctx.shadowBlur=0;
+    } else {
+      ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.font=fs(11);
+      ctx.fillText('RÉCORD  '+highscore.toFixed(2)+'s',cx,cy+44);
+    }
+
+    ctx.strokeStyle='rgba(255,255,255,0.1)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(cx-100,cy+60); ctx.lineTo(cx+100,cy+60); ctx.stroke();
+
+    const deadOpts = mobile
+      ? [{key:'TAP',label:'REINICIAR',color:'#00ffcc'},{key:'',label:'MENÚ →',color:'#fff'}]
+      : [{key:'ESPACIO / ENTER',label:'REINICIAR',color:'#00ffcc'},{key:'Q',label:'MENÚ',color:'#fff'}];
+
+    deadOpts.forEach((o,i) => {
+      const y=cy+82+i*26;
+      ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.font=fs(11); ctx.fillText(o.key,cx-50,y);
+      ctx.fillStyle=o.color; ctx.font=fs(12); ctx.fillText(o.label,cx+50,y);
+    });
+  }
+}
+
+// ─── Loop ─────────────────────────────────────────────────────
+(function loop() { update(); draw(); requestAnimationFrame(loop); })();
+
+// ─── Service Worker ───────────────────────────────────────────
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
